@@ -1,0 +1,39 @@
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pull-request-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Tests and production build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore NuGet packages and build the .NET Framework solution
+        shell: powershell
+        run: |
+          nuget restore Study.sln -NonInteractive
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          & $msbuild Study.sln /p:Configuration=Release /nologo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test the player ranking solver in the release assembly
+        shell: powershell
+        run: |
+          $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path 'Study\bin\Release\Study.exe').Path)
+          $type = $assembly.GetType('Study.Programmers.Lessons178871Solver', $true)
+          $solver = [Activator]::CreateInstance($type, $true)
+          $order = $solver.solution([string[]]@('a','b','c'), [string[]]@('c','c','b'))
+          if (($order -join ',') -ne 'c,b,a') { throw 'Unexpected ranking' }

@@ -1,0 +1,72 @@
+name: Merge tested Dependabot updates
+
+on:
+  workflow_run:
+    workflows: ["Pull request checks"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.repository_owner_id == '70061182' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/pull-request.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: dependabot-merge
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+    steps:
+      # Never check out or execute PR code in this privileged job.
+      - name: Verify the tested revision and merge
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run=$(gh api "$repo/actions/runs/$RUN")
+          jq -e --argjson attempt "$ATTEMPT" --arg sha "$SHA" '
+            .run_attempt == $attempt and .conclusion == "success" and .head_sha == $sha
+          ' <<< "$run" > /dev/null
+          jobs=$(gh api "$repo/actions/runs/$RUN/attempts/$ATTEMPT/jobs")
+          jq -e '.total_count == 1 and .jobs[0].name == "Tests and production build"
+            and .jobs[0].conclusion == "success"' <<< "$jobs" > /dev/null
+
+          # workflow_run.pull_requests may be empty. Resolve the open PR by branch and SHA.
+          number=$(gh api --method GET "$repo/pulls" -f state=open -f base=master \
+            -f head="$GITHUB_REPOSITORY_OWNER:$BRANCH" |
+            jq -r --arg sha "$SHA" 'if length == 1 and .[0].head.sha == $sha then .[0].number else empty end')
+          if [[ -z "$number" ]]; then exit 0; fi
+
+          for delay in 0 3 6 12 24; do
+            sleep "$delay"
+            pr=$(gh api "$repo/pulls/$number")
+            state=$(jq -r .mergeable_state <<< "$pr")
+            if [[ "$state" != unknown && "$state" != unstable ]]; then break; fi
+          done
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg branch "$BRANCH" --arg sha "$SHA" '
+            .user.login == "dependabot[bot]" and .user.type == "Bot" and
+            .head.repo.full_name == $repo and .base.repo.full_name == $repo and
+            .head.ref == $branch and .head.sha == $sha and .base.ref == "master" and
+            .state == "open" and .draft == false and .mergeable and .mergeable_state == "clean"
+          ' <<< "$pr" > /dev/null
+          result=$(gh api --method PUT "$repo/pulls/$number/merge" -f sha="$SHA" -f merge_method=merge)
+          jq -e '.merged == true' <<< "$result" > /dev/null
+          echo "merged=true" >> "$GITHUB_OUTPUT"
+          echo "Merged #$number at $(jq -r .sha <<< "$result")" >> "$GITHUB_STEP_SUMMARY"
